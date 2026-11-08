@@ -724,7 +724,20 @@ def _post_instagram(acct, job_id, video, result, mode):
             return True
         return (s.get("status") or "rejected") if s.get("status_code") in ("ERROR", "EXPIRED") else None
 
-    _wait(ready, "Instagram processing")
+    try:
+        _wait(ready, "Instagram processing")
+    except SocialError as e:
+        if not public:
+            raise
+        # 2207052 and friends: Instagram could not fetch the link (Threads may have just fetched the same
+        # file). Hand the file over directly once instead.
+        print(f"[warn] instagram could not use the link ({str(e)[:120]}); uploading the file directly", flush=True)
+        container = _call("POST", f"{GRAPH}/{uid}/media", params={**{k: v for k, v in params.items() if k != "video_url"},
+                                                                  "upload_type": "resumable"})
+        _call("POST", container["uri"], body=video, timeout=900, headers={
+            "Authorization": f"OAuth {t}", "offset": "0", "file_size": str(len(video))})
+        cid = container["id"]
+        _wait(ready, "Instagram processing")
     media = _call("POST", f"{GRAPH}/{uid}/media_publish", params={"creation_id": cid, "access_token": t})
     link = _call("GET", f"{GRAPH}/{media['id']}", params={"fields": "permalink", "access_token": t})
     return {"url": link.get("permalink"), "id": media["id"]}
@@ -852,10 +865,12 @@ POSTERS = {"youtube": _post_youtube, "facebook": _post_facebook, "instagram": _p
 
 
 def _mark(job_id, platform, **state):
-    job = pipeline.Job(job_id)
-    social = job.status.setdefault("social", {})
-    social[platform] = {**state, "at": pipeline._now()}
-    job.save()
+    # n8n posts to several platforms at once: read, change and write in one step, so one platform's
+    # mark never overwrites another's with an older copy of the status
+    with pipeline._status_lock:
+        job = pipeline.Job(job_id)
+        job.status.setdefault("social", {})[platform] = {**state, "at": pipeline._now()}
+        job.save()
 
 
 def mark_queued(job_id, platforms, mode):

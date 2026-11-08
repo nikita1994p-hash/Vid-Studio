@@ -85,7 +85,7 @@ STAGES = [
     ("youtube", "YouTube"),
 ]
 
-_status_lock = threading.Lock()
+_status_lock = threading.RLock()   # re-entrant: social._mark reloads and saves inside it
 
 
 class PipelineError(RuntimeError):
@@ -316,6 +316,17 @@ def _read_json(path, default=None):
         return default
 
 
+def _read_status(path, tries=8):
+    """status.json of an existing video. While another thread replaces it, the Windows-mounted data folder
+    can show it missing or half written for a moment (n8n posts to several platforms at once): retry."""
+    for i in range(tries):
+        data = _read_json(path)
+        if data is not None:
+            return data
+        time.sleep(0.15)
+    return None
+
+
 # ------------------------------------------------------------------------ jobs
 
 def new_job_id():
@@ -336,7 +347,12 @@ class Job:
         self.dir = job_dir(job_id)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / "status.json"
-        self.status = _read_json(self.path) or {
+        existing = any(self.dir.iterdir())
+        self.status = _read_status(self.path) if existing else None
+        if existing and self.status is None and (self.dir / "plan.json").exists():
+            # never replace a real video's progress with a blank one because a read failed
+            raise PipelineError("this video's status could not be read - try again")
+        self.status = self.status or {
             "job_id": job_id,
             "kind": kind,
             "mock": mock,
@@ -392,7 +408,7 @@ class Job:
 
 def load_job(job_id):
     d = job_dir(job_id)
-    status = _read_json(d / "status.json")
+    status = _read_status(d / "status.json") if d.exists() else None
     if status is None:
         raise PipelineError("no such video")
     pick = _read_json(d / "pick.json") or {}
