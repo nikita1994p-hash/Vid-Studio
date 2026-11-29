@@ -1102,7 +1102,10 @@ def jobs():
 @app.get("/api/jobs/{job_id}")
 def job(job_id: str):
     try:
-        return pipeline.load_job(job_id)
+        data = pipeline.load_job(job_id)
+        if isinstance(data, dict) and (data.get("status") or {}).get("state") == "error":
+            data["retry"] = pipeline.retry_mode(job_id)   # the Retry button: resume / restart / None
+        return data
     except Exception as e:
         _fail(e)
 
@@ -1191,6 +1194,44 @@ def choose_hook(job_id: str, req: ChooseRequest, request: Request):
 
     space.thread(run)
     return {"job_id": job_id}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str, request: Request):
+    """Try a failed video again: from the voice-over on when its script is ready, else from the start
+    with the same topic. A daily video is then posted where the daily run would have posted it."""
+    try:
+        mode = pipeline.retry_mode(job_id)
+    except Exception as e:
+        _fail(e)
+    if not mode:
+        raise HTTPException(400, "only a failed video can be tried again")
+    if not _busy.acquire(blocking=False):
+        raise HTTPException(409, "another video is being produced right now - try again when it is done")
+    user = _user(request)
+
+    def run():
+        try:
+            if mode == "resume":
+                result, after = pipeline.resume(job_id)
+            else:
+                result, after = pipeline.restart(job_id), {}
+            if after.get("publish") and not result.get("waiting"):
+                try:
+                    _send_to_n8n(job_id, after["publish"]["mode"], after["publish"]["platforms"])
+                except Exception as e:
+                    traceback.print_exc()
+                    notify.send("error", f"❌ The retried daily video was made but not sent to n8n: "
+                                         f"{getattr(e, 'detail', e)}\n{notify.link(job_id)}")
+            if not after.get("daily"):
+                _follow_up(result, after, user)
+        except Exception:
+            traceback.print_exc()  # recorded in status.json
+        finally:
+            _busy.release()
+
+    space.thread(run)
+    return {"job_id": job_id, "mode": mode}
 
 
 @app.patch("/api/jobs/{job_id}")
@@ -1741,7 +1782,7 @@ def produce(req: ProduceRequest | None = None):
                     after = {"daily": True, "publish": {"mode": "auto", "platforms": social.default_platforms()}}
                     result = pipeline.produce(topic=(req.topic or "").strip() or None,
                                               mock=req.mock, use_video_hook=req.use_video_hook,
-                                              choose=choose, after=after if choose else None)
+                                              choose=choose, after=after)
                     if result.get("waiting"):
                         waiting.append({"job_id": result["job_id"], "channel": meta["id"]})
                         continue

@@ -916,7 +916,7 @@ def _retry(fn, what, tries=3):
         except Exception as e:  # the SDKs raise several error types; all are retried the same way
             if attempt == tries:
                 raise PipelineError(f"{what} failed after {tries} tries: {e}") from e
-            time.sleep(5 * attempt)
+            time.sleep(5 * attempt)   # 6 tries wait 5+10+15+20+25 s = 75 s in all
 
 
 def _output(it, kind):
@@ -1500,7 +1500,9 @@ def tts_edge(text, path):
             raise PipelineError("edge-tts returned no audio")
         return bytes(audio), words
 
-    mp3, words = _retry(lambda: asyncio.run(run()), "voice-over (edge-tts)")
+    # Microsoft's free service drops single requests now and then ("No audio was received"), for a
+    # minute or so: the same line goes through on a later try
+    mp3, words = _retry(lambda: asyncio.run(run()), "voice-over (edge-tts)", tries=6)
     _restore_punctuation(text, words)
     src = path.with_suffix(".mp3")
     src.write_bytes(mp3)
@@ -2766,7 +2768,72 @@ def _produce(job, topic, mock, use_video, lines, choose=False, after=None):
         import notify
         notify.send("done", f"✍ Pick the hook and title: {job.status['topic']}\n{notify.link(job.id)}")
         return {"job_id": job.id, "waiting": True}
-    return _build(job, ctx, hook, chosen.loop_line, _series_title(title, prefix))
+    title = _series_title(title, prefix)
+    _save_resume(d, plan, hook, chosen.loop_line, title, ctx, after)
+    return _build(job, ctx, hook, chosen.loop_line, title)
+
+
+def _save_resume(d, plan, hook, loop_line, title, ctx, after):
+    """Everything _build needs, so a video that fails later (voice, pictures, edit, upload) can carry on
+    from the voice-over with the same script, hook, title and episode number (resume)."""
+    _write_json(d / "resume.json", {"plan": plan.model_dump(), "hook": hook, "loop_line": loop_line,
+                                    "title": title, "after": after or {},
+                                    "ctx": {k: v for k, v in ctx.items() if k not in ("plan", "client")}})
+
+
+def retry_mode(job_id):
+    """How a failed video can be tried again: 'resume' (the script is ready: from the voice-over on),
+    'restart' (it failed while writing the script: the same topic again) or None."""
+    d = job_dir(job_id)
+    status = _read_json(d / "status.json") or {}
+    if status.get("state") != "error" or status.get("kind", "generated") != "generated":
+        return None
+    if (d / "resume.json").is_file():
+        return "resume"
+    # an A/B version or a video that already had its script is never started over as a new one
+    if status.get("variant_of") or (d / "pick.json").is_file():
+        return None
+    return "restart"
+
+
+def resume(job_id):
+    """Make a failed video again from the voice-over on: the saved script, hook, title and episode.
+    Returns (result, after) - after says where a daily video is posted."""
+    d = job_dir(job_id)
+    if retry_mode(job_id) != "resume":
+        raise PipelineError("this video cannot carry on from the voice-over - it is not a failed video with a script")
+    data = _read_json(d / "resume.json")
+    job = Job(job_id)
+    token = _job_options.set(job.status.get("options") or {})
+    try:
+        job.status["state"] = "running"
+        job.status.pop("error", None)
+        job.save()
+        mock = bool(data["ctx"].get("mock"))
+        ctx = {**data["ctx"], "plan": Plan.model_validate(data["plan"]), "client": None if mock else _client()}
+        result = _build(job, ctx, data["hook"], data["loop_line"], data["title"])
+        if job.status.get("queue_id"):
+            __import__("topics").mark_used(job.status["queue_id"], job.id)
+        return result, data.get("after") or {}
+    except Exception as e:
+        job.fail(str(e))
+        import notify
+        notify.send("error", f"❌ Retry failed: {job.status.get('topic') or 'video'}\n{str(e)[:400]}\n{notify.link(job.id)}")
+        raise
+    finally:
+        _job_options.reset(token)
+
+
+def restart(job_id):
+    """A video that failed while writing its script: the same topic again, in the same place."""
+    if retry_mode(job_id) != "restart":
+        raise PipelineError("this video cannot be started again")
+    status = _read_json(job_dir(job_id) / "status.json") or {}
+    result = produce(topic=status.get("topic"), mock=bool(status.get("mock")), job_id=job_id,
+                     options=status.get("options"))
+    if status.get("queue_id"):
+        __import__("topics").mark_used(status["queue_id"], job_id)
+    return result
 
 
 def pick_data(job_id):
@@ -2820,7 +2887,9 @@ def choose_and_build(job_id, hook, title):
         job.save()
         ctx = {**pick["ctx"], "plan": plan, "client": _client(),
                "hook_score": hook_score, "title_score": title_score}
-        return _build(job, ctx, chosen.text, chosen.loop_line, _series_title(title, pick.get("prefix") or ""))
+        title = _series_title(title, pick.get("prefix") or "")
+        _save_resume(d, plan, chosen.text, chosen.loop_line, title, ctx, pick.get("after"))
+        return _build(job, ctx, chosen.text, chosen.loop_line, title)
     except Exception as e:
         job.fail(str(e))
         import notify

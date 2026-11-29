@@ -200,6 +200,10 @@ async function renderVideo(id) {
           ${result?.variant_of ? ` <a href="#/video/${esc(result.variant_of)}">of the original</a>` : ""}</div>
         <section class="card">${stepper(status.stages)}
           ${status.error ? `<div class="error-box">${esc(status.error)}</div>` : ""}
+          ${data.retry ? `<div class="actions"><button class="btn btn-primary" id="retry-btn"
+            title="${data.retry === "resume" ? "Same script, hook, title and number; a daily video is then posted as usual"
+              : "It failed while writing the script: the same topic from the start"}">
+            ↻ ${data.retry === "resume" ? "Retry from the voice-over" : "Retry from the start"}</button></div>` : ""}
         </section>
         ${status.state === "waiting" && plan ? pickCard(plan, scores, pick) : ""}
         ${factCard(factcheck)}
@@ -325,6 +329,14 @@ async function renderVideo(id) {
       toast("Cover updated");
       route();
     } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "Remake cover"; }
+  });
+  $("#retry-btn")?.addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    try {
+      const r = await api(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+      toast(r.mode === "resume" ? "Retrying from the voice-over — follow it live" : "Starting again — follow it live");
+      route();
+    } catch (e) { toast(e.message, true); ev.target.disabled = false; }
   });
   $("#rerender-btn")?.addEventListener("click", async () => {
     try {
