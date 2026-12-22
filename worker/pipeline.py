@@ -96,6 +96,11 @@ SETTINGS_FILE = space.Here("settings.json")   # what the Studio Settings page sa
 _job_options = contextvars.ContextVar("job_options", default=None)  # one video's own choices
 _settings_cache = {}   # channel folder -> (mtime, data)
 
+# Kokoro-82M voices (English): am/bm male, af/bf female; a = American, b = British
+KOKORO_VOICES = ["am_michael", "am_fenrir", "am_puck", "am_echo", "am_eric", "am_liam", "am_onyx", "am_adam",
+                 "af_heart", "af_bella", "af_nicole", "af_sarah", "af_nova", "af_sky",
+                 "bm_george", "bm_fable", "bm_lewis", "bm_daniel", "bf_emma", "bf_isabella"]
+
 # Everything the Studio can change. Keys (API tokens) are deliberately not here: they stay in .env.
 # type: text | textarea | number | bool | select | color | signed (a "+8%"-style value, unit in "unit")
 SETTINGS_SCHEMA = [
@@ -140,7 +145,9 @@ SETTINGS_SCHEMA = [
     {"key": "REF_MIN_VIEWS", "group": "References", "label": "Minimum views", "type": "number", "min": 1000, "max": 10000000, "default": "20000"},
     {"key": "REF_KEEP", "group": "References", "label": "New references kept per search (best first)", "type": "number", "min": 4, "max": 30, "default": "12"},
     # voice
-    {"key": "TTS_PROVIDER", "group": "Voice", "label": "Voice engine", "type": "select", "options": ["edge", "gemini"], "default": "edge"},
+    {"key": "TTS_PROVIDER", "group": "Voice", "label": "Voice engine", "type": "select", "options": ["edge", "kokoro", "gemini"], "default": "edge"},
+    {"key": "KOKORO_VOICE", "group": "Voice", "label": "Kokoro voice (am/bm male, af/bf female; a = American, b = British)",
+     "type": "select", "options": KOKORO_VOICES, "default": "am_michael"},
     {"key": "VOICE_LOCALE", "group": "Voice", "label": "Voice language / accent", "type": "select", "options": [], "default": "en-US"},
     {"key": "VOICE_GENDER", "group": "Voice", "label": "Voice gender", "type": "select", "options": ["Any", "Male", "Female"], "default": "Any"},
     {"key": "EDGE_VOICE", "group": "Voice", "label": "Voice", "type": "select", "options": [], "default": "en-US-AndrewMultilingualNeural"},
@@ -1539,9 +1546,49 @@ def mock_tts(text, path):
     return None
 
 
+_kokoro, _kokoro_lock = {}, threading.Lock()
+
+
+def tts_kokoro(text, path):
+    """Kokoro-82M: a free open voice model that runs on this computer (no service to go down).
+    Slower than Edge on a CPU, but never refused. Returns word timings for exact subtitles."""
+    import numpy as np
+    from kokoro import KPipeline
+    voice = env("KOKORO_VOICE", "am_michael")
+    lang = "b" if voice.startswith("b") else "a"     # British or American English
+    try:   # the Speed slider (+8%) works for Kokoro too
+        speed = 1 + float(env("EDGE_RATE", "+8%").rstrip("%")) / 100
+    except ValueError:
+        speed = 1.08
+    with _kokoro_lock:
+        pipe = _kokoro.get(lang) or _kokoro.setdefault(lang, KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M"))
+        chunks, words, offset = [], [], 0.0
+        for r in pipe(text, voice=voice, speed=max(0.5, min(2.0, speed))):
+            if r.audio is None:
+                continue
+            audio = r.audio.numpy() if hasattr(r.audio, "numpy") else np.asarray(r.audio)
+            for tok in r.tokens or []:
+                if tok.start_ts is not None and tok.end_ts is not None and any(ch.isalnum() for ch in tok.text):
+                    words.append({"w": tok.text, "s": offset + tok.start_ts, "e": offset + tok.end_ts})
+            chunks.append(audio)
+            offset += len(audio) / 24000
+    if not chunks:
+        raise PipelineError("Kokoro returned no audio")
+    pcm = (np.clip(np.concatenate(chunks), -1, 1) * 32767).astype("<i2").tobytes()
+    _write_wav(path, pcm, 24000)
+    _restore_punctuation(text, words)
+    return words or None
+
+
 def voice_over(client, text, path, mock):
     """edge-tts is free, so test runs use it too; the tone is only a fallback for offline tests."""
     provider = env("TTS_PROVIDER", "edge")
+    if provider == "kokoro":
+        try:
+            return tts_kokoro(text, path)
+        except Exception as e:   # a voice-over in Edge's voice beats no video
+            print(f"[warn] Kokoro failed ({str(e)[:160]}); using Edge for this line", flush=True)
+            provider = "edge"
     if provider == "edge":
         try:
             return tts_edge(text, path)
@@ -2961,7 +3008,8 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
         words.append(voice_over(client, s["text"], d / f"voice_{i:02}.wav", mock))
         job.stage("voice", "running", f"{i + 1}/{n}")
     job.stage("voice", "done", f"{n} clips, {env('TTS_PROVIDER', 'edge')}"
-              + (f" · {env('EDGE_VOICE').split('-')[-1].replace('Neural', '')}" if env("TTS_PROVIDER", "edge") == "edge" else ""))
+              + (f" · {env('EDGE_VOICE').split('-')[-1].replace('Neural', '')}" if env("TTS_PROVIDER", "edge") == "edge"
+                 else f" · {env('KOKORO_VOICE', 'am_michael')}" if env("TTS_PROVIDER", "edge") == "kokoro" else ""))
 
     provider = visual_provider()
     job.stage("visuals", "running", f"0/{n} · {provider}")
@@ -3093,7 +3141,8 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
         "parts": total,
         "variant": variant,
         "variant_of": variant_of,
-        "voice": env("EDGE_VOICE") if env("TTS_PROVIDER", "edge") == "edge" else env("TTS_VOICE", "Puck"),
+        "voice": env("EDGE_VOICE") if env("TTS_PROVIDER", "edge") == "edge"
+        else env("KOKORO_VOICE", "am_michael") if env("TTS_PROVIDER", "edge") == "kokoro" else env("TTS_VOICE", "Puck"),
         "loop_line": loop_line or None,
         "title": title,
         "description": description[:4900],
