@@ -53,7 +53,7 @@ def add(lines, top=False):
 class TopicVerdict(BaseModel):
     n: int = Field(description="the topic's number in the list")
     verdict: str = Field(description="ok, fix (spelling or wording corrected) or doubt (not a real, legal, startable small business)")
-    topic: str = Field(description="the topic as it should read: same business, correct spelling, 2-6 words, sentence case")
+    topic: str = Field(description="the topic as it should read: same subject, correct spelling, no longer than the limit in the task, sentence case")
     note: str = Field(description="for fix or doubt: what was wrong, a few words; empty for ok")
 
 
@@ -72,7 +72,7 @@ def _review(names):
         "For every topic decide:",
         *N["topic_ok"],
         f"- fix: the same {N['subject']} but the name has a typo, wrong word, broken brackets, a brand name or",
-        "  more than 6 words - give the corrected name;",
+        f"  more than {N.get('topic_words', 6)} words - give the corrected name;",
         f"- doubt: ONLY when it is {N['topic_doubt']}, or a duplicate of an earlier topic in this list.",
         f"Never invent a different {N['subject']}. Answer for every number.",
         "",
@@ -130,7 +130,13 @@ def suggest(count=30):
     """Ask Gemini for fresh ideas that are neither filmed nor queued yet."""
     count = max(5, min(100, int(count)))
     taken = [x["topic"] for x in _load()] + [h.get("topic") or "" for h in pipeline._history()]
-    if pipeline.env("NICHE_KIND", "business") == "health":
+    if pipeline.is_stories():
+        ask = (f"List {count} true, publicly known business stories for a dark-humour YouTube series about how money is "
+               "really made: scams of the past, giant flops, stupid ideas that worked, dirty pricing tricks, plans that "
+               "backfired. Each one is a single line of 8-20 words that names the thing and its absurd twist, e.g. "
+               "'Hanoi paid for every rat tail in 1902, so people bred more rats'. Only stories you are sure are true "
+               "and widely reported; no recent tragedies, no private people. ")
+    elif pipeline.env("NICHE_KIND", "business") == "health":
         ask = (f"List {count} specific, safe, science-backed exercises, habits or health facts for the YouTube "
                f"series '{pipeline.env('SERIES_NAME') or 'this channel'}' about {pipeline.env('CHANNEL_NICHE')} "
                f"(audience: {pipeline.env('CHANNEL_AUDIENCE', 'American viewers')}). Each one 2-6 words, e.g. "

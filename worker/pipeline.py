@@ -12,6 +12,7 @@ import json
 
 import hookscore_shorts
 import niches
+import stories
 import math
 import space
 import os
@@ -110,6 +111,10 @@ SETTINGS_SCHEMA = [
     {"key": "CHANNEL_NICHE", "group": "Content", "label": "Channel niche", "type": "textarea"},
     {"key": "NICHE_KIND", "group": "Content", "label": "Niche kind (what the checks and hook scores look for)",
      "type": "select", "options": list(niches.KINDS), "default": "business"},
+    {"key": "STORY_FORMAT", "group": "Content", "label": "Story format (niche kind 'stories'): rotate = a different one every episode",
+     "type": "select", "options": ["rotate", *stories.FORMATS], "default": "rotate"},
+    {"key": "SWEARING", "group": "Content", "label": "Swearing in the voice-over (niche kind 'stories'; titles and covers stay clean)",
+     "type": "select", "options": list(stories.SWEARING), "default": "mild"},
     {"key": "CHANNEL_AUDIENCE", "group": "Content", "label": "Audience", "type": "textarea"},
     {"key": "SERIES_NAME", "group": "Content", "label": "Series name", "type": "text"},
     {"key": "SERIES_RULES", "group": "Content", "label": "Series rules", "type": "textarea"},
@@ -148,6 +153,8 @@ SETTINGS_SCHEMA = [
     {"key": "TTS_PROVIDER", "group": "Voice", "label": "Voice engine", "type": "select", "options": ["edge", "kokoro", "gemini"], "default": "edge"},
     {"key": "KOKORO_VOICE", "group": "Voice", "label": "Kokoro voice (am/bm male, af/bf female; a = American, b = British)",
      "type": "select", "options": KOKORO_VOICES, "default": "am_michael"},
+    {"key": "KOKORO_VOICE_2", "group": "Voice", "label": "Second Kokoro voice (the other person in a sketch)",
+     "type": "select", "options": KOKORO_VOICES, "default": "bm_george"},
     {"key": "VOICE_LOCALE", "group": "Voice", "label": "Voice language / accent", "type": "select", "options": [], "default": "en-US"},
     {"key": "VOICE_GENDER", "group": "Voice", "label": "Voice gender", "type": "select", "options": ["Any", "Male", "Female"], "default": "Any"},
     {"key": "EDGE_VOICE", "group": "Voice", "label": "Voice", "type": "select", "options": [], "default": "en-US-AndrewMultilingualNeural"},
@@ -522,6 +529,8 @@ class Scene(BaseModel):
     image_prompt_2: str = Field(default="", description=(
         "English prompt for a SECOND, different shot of the same moment, cut in halfway: a close-up of the "
         "detail, the work in action or a first-person view - same style, never the same framing"))
+    speaker: str = Field(default="narrator", description=(
+        "who says this line: 'narrator', or 'other' for the second person of a sketch"))
 
 
 class Plan(BaseModel):
@@ -573,6 +582,7 @@ class HookReview(BaseModel):
 
 class PromptFix(BaseModel):
     scene: int = Field(description="0 = the hook visual, 1..n = body scene number")
+    second: bool = Field(default=False, description="true when it is the scene's SECOND SHOT that is rewritten")
     problem: str = Field(description="what the image model would likely get wrong, a few words")
     prompt: str = Field(description="the whole prompt rewritten so it draws cleanly, same subject and mood")
 
@@ -590,6 +600,9 @@ class FactCheck(BaseModel):
 def _formulas():
     """The shared hook formulas, then the channel's own hooks.json: 'skip' drops formula ids that do not fit
     the channel (e.g. made-up statistics), 'hooks' adds the channel's own first, 'rules' adds rules."""
+    if is_stories():   # its own formulas; the ones of the last episodes rest, so the hooks do not all sound alike
+        used = _recent_formulas()
+        return stories.HOOK_RULES, [h for h in stories.HOOKS if h["id"] not in used]
     path = SKILLS / "yt-script" / "hooks.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     rules, hooks = list(data.get("rules", [])), list(data.get("hooks", []))
@@ -599,6 +612,21 @@ def _formulas():
     known = {h.get("id") for h in hooks}
     hooks = [h for h in own.get("hooks") or [] if h.get("id") not in known] + hooks
     return rules + list(own.get("rules") or []), hooks
+
+
+def _recent_formulas(n=2):
+    """Hook formula ids of the last n finished episodes."""
+    out = []
+    for h in reversed(_history()):
+        try:
+            f = (_read_json(job_dir(h["job"]) / "result.json") or {}).get("hook_formula")
+        except Exception:  # a deleted video
+            f = None
+        if f:
+            out.append(f)
+        if len(out) >= n:
+            break
+    return out
 
 
 def _recent_hooks(history, n=8):
@@ -691,6 +719,7 @@ def _prompt(topic, history, episode, part=None, script=None, ref=None):
     body_words = env("BODY_WORDS", "90-120").strip() or "90-120"
     series = env("SERIES_NAME")
     N = niche()
+    story = story_format(episode)   # None outside the 'stories' kind
     lines = [
         f"You write a YouTube Short for a channel about: {env('CHANNEL_NICHE', 'surprising science facts')}.",
         *([f"This is episode #{episode} of the series '{series}'. {env('SERIES_RULES')}"] if series else []),
@@ -706,18 +735,21 @@ def _prompt(topic, history, episode, part=None, script=None, ref=None):
         "SCRIPT RULES - the structure every script must follow:",
         script_rules(),
         "",
+        *([*stories.FORMATS[story]["rules"], "", *stories.HUMOR, "",
+           *stories.SWEARING.get(env("SWEARING", "mild"), stories.SWEARING["mild"]), ""] if story else []),
         "HOOK - write exactly 5 different hooks, each built on a different formula below. The hook is the",
         "first 3-5 seconds: it confirms the promise, opens a question the viewer cannot close, and",
         f"proves the payoff exists. Max {hook_max} words. Never open with who we are or 'in this video'.",
         "Each hook has its own loop_line (max 14 words): the last sentence of the whole video. Read",
         "loop_line and then the hook aloud: together they must sound like one natural sentence or thought,",
         "so the Short loops seamlessly. The loop_line never repeats the hook and never says 'watch again'.",
-        "Each hook is scored 0-100 on five things and the weakest one drags the score down, so hit ALL",
-        "five: (1) SPECIFIC - a concrete number, price or name from the body; (2) YOU - 'you' or 'your' in",
-        "the first six words; (3) STAKES - what it costs, what you lose or waste, what to stop or never do;",
-        "(4) CURIOSITY - an open gap (why, how, what, but, until, nobody) that the hook does NOT answer",
-        f"itself, so never 'because', 'so that', 'which means'; (5) 8-{hook_max} words. It must still sound like a",
-        f"person talking, stay on this exact {N['subject']} and use only figures the body states.",
+        *(stories.SCORING if story else [
+            "Each hook is scored 0-100 on five things and the weakest one drags the score down, so hit ALL",
+            "five: (1) SPECIFIC - a concrete number, price or name from the body; (2) YOU - 'you' or 'your' in",
+            "the first six words; (3) STAKES - what it costs, what you lose or waste, what to stop or never do;",
+            "(4) CURIOSITY - an open gap (why, how, what, but, until, nobody) that the hook does NOT answer",
+            f"itself, so never 'because', 'so that', 'which means'; (5) 8-{hook_max} words."]),
+        f"It must still sound like a person talking, stay on this exact {N['subject']} and use only figures the body states.",
         "Hook rules: " + " | ".join(rules),
         "Formulas (id - name - shape - example):",
     ]
@@ -730,36 +762,38 @@ def _prompt(topic, history, episode, part=None, script=None, ref=None):
         "Concrete facts, numbers, names. Every scene earns the next one; the last body scene is the PAYOFF",
         "from the script rules and ends with a full stop - the loop_line comes after it and is the ONLY",
         "line that may end open. No 'subscribe' begging.",
-        "image_prompt: a vivid vertical 9:16 illustration, consistent visual style across scenes,",
-        "NO text, NO letters, NO captions, NO watermarks, NO real people's faces or logos.",
-        "Write prompts an image model draws cleanly: ONE clear subject, a plain setting, a named camera",
-        "angle and light. Avoid what it draws badly: close-up hands or fingers, people holding small tools,",
-        "crowds, several people touching or interacting, readable screens, signs, price tags, receipts,",
-        "banknotes, mirrors, keyboards and intricate machinery up close. Show a person from behind, at a",
-        "distance or as a silhouette; prefer the place, the equipment or the finished result.",
-        *_visual_rules(episode),
+        *(stories.VISUALS if story else [
+            "image_prompt: a vivid vertical 9:16 illustration, consistent visual style across scenes,",
+            "NO text, NO letters, NO captions, NO watermarks, NO real people's faces or logos.",
+            "Write prompts an image model draws cleanly: ONE clear subject, a plain setting, a named camera",
+            "angle and light. Avoid what it draws badly: close-up hands or fingers, people holding small tools,",
+            "crowds, several people touching or interacting, readable screens, signs, price tags, receipts,",
+            "banknotes, mirrors, keyboards and intricate machinery up close. Show a person from behind, at a",
+            "distance or as a silhouette; prefer the place, the equipment or the finished result.",
+            *_visual_rules(episode)]),
         "stock_query: 2-3 plain English nouns for a PHOTO of what is literally visible (e.g. 'laundromat',",
         "'vending machine', 'pressure washer driveway'), never abstract ideas, people's names or brands. on_screen: the one number or fact the viewer must",
-        f"remember from that scene, max 5 words. on_screen ALWAYS {N['on_screen_rule']}",
+        f"remember from that scene, max 5 words. on_screen {'' if story else 'ALWAYS '}{N['on_screen_rule']}",
         f"(e.g. {N['on_screen']}) - never spelled out, unlike the narration.",
         "",
-        "TITLES - 5 options, max 60 characters, subject first, a concrete number or name if possible,",
-        "must not repeat the hook word for word.",
+        *(stories.TITLES if story else [
+            "TITLES - 5 options, max 60 characters, subject first, a concrete number or name if possible,"]),
+        "They must not repeat the hook word for word.",
         *(["Every title carries a concrete figure or detail from the body (e.g. '$200 a Yard Raking Leaves',",
            "'The $500 Leaf Business Nobody Wants'), never just the business name, and never an episode number",
-           "(the Studio adds it)."] if env("SERIES_TITLE_POSITION", "start") == "end" else []),
+           "(the Studio adds it)."] if env("SERIES_TITLE_POSITION", "start") == "end" and not story else []),
         "DESCRIPTION - 2-3 sentences that answer the query a real person would type, then 3 hashtags",
         "including #shorts. TAGS - 8-12 short search phrases, no '#', no commas inside a tag.",
-        "COMMENT - one short question to viewers about this business, for the first comment.",
+        "COMMENT - one short question to viewers about this " + N["subject"] + ", for the first comment.",
         "COVER_LINES - the cover picture viewers see before they tap: 2-3 lines, max 14 characters each,",
         f"line 1 {N['cover']}",
         "in 1-3 plain words. The figure must be one the script really says.",
         "",
     ]
-    lines += _compare_rules()
+    lines += [] if story else _compare_rules()
     try:
         import abtest
-        hint = abtest.prompt_hint()
+        hint = "" if story else abtest.prompt_hint()   # those tests compared start-a-business hooks
     except Exception as e:  # missing stats must never stop a video
         print(f"[warn] no A/B hint: {e}", flush=True)
         hint = ""
@@ -779,7 +813,7 @@ def _prompt(topic, history, episode, part=None, script=None, ref=None):
             + (f" | why it worked: {ref.get('why', '')[:200]}" if ref.get("why") else "")
             + (f" | angle for this channel: {ref.get('angle', '')[:240]}" if ref.get("angle") else "") + "</reference>",
             "Use its angle, its kind of hook and its pacing for THIS topic. Never copy its title, its sentences",
-            "or its figures - every number comes from this business.",
+            f"or its figures - every number comes from this {N['subject']}.",
             "",
         ]
     if script:
@@ -837,6 +871,15 @@ CONTACTS = re.compile(r"https?://\S+|\bwww\.\S+|\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b|(
                       r"|\b[\w-]+\.(com|net|org|io|co|ly|me|gg|link|xyz|app|shop|store|ru|ua)\b(/\S*)?", re.I)
 
 
+def is_stories():
+    return env("NICHE_KIND", "business") == "stories"
+
+
+def story_format(episode):
+    """How this episode is told ('war-story', 'sketch'...), or None when the channel is not 'stories'."""
+    return stories.format_for(episode, env("STORY_FORMAT", "rotate")) if is_stories() else None
+
+
 def check_input(text, what):
     """Refuse creator text that talks to the AI instead of being content."""
     if text and INJECTION.search(text):
@@ -857,6 +900,16 @@ def _clean_plan(plan):
     plan.titles = [t for t in (strip_contacts(x) for x in plan.titles) if t]
     plan.tags = [t for t in (strip_contacts(x) for x in plan.tags) if t]
     plan.cover_lines = [strip_contacts(x) for x in plan.cover_lines]
+    if is_stories():   # swear words only in the voice: a title or cover with one loses ads and reach
+        plan.description, plan.comment = stories.clean(plan.description), stories.clean(plan.comment)
+        plan.hook_on_screen = stories.clean(plan.hook_on_screen)
+        shown = 0
+        for s in plan.scenes:   # big text only for real numbers, three at most: the picture tells the rest
+            keep = re.search(r"\d", s.on_screen or "") and shown < 3
+            s.on_screen = stories.clean(s.on_screen) if keep else ""
+            shown += bool(keep)
+        for name in ("titles", "tags", "cover_lines"):
+            setattr(plan, name, stories.clean_list(getattr(plan, name)))
     return plan
 
 
@@ -979,7 +1032,7 @@ def make_plan(client, topic, history, episode, part=None, script=None, ref=None)
             ), "text")), 90)
             print(f"[info] script written by {model}", flush=True)
             plan = _clean_plan(plan)
-            return plan if script else _tighten(client, model, plan)
+            return plan if script else _punch_up(client, model, _tighten(client, model, plan), story_format(episode))
         except Exception as e:
             print(f"[warn] {model} failed: {str(e)[:200]}", flush=True)
             errors.append(f"{model}: {str(e)[:160]}")
@@ -1008,8 +1061,9 @@ def _tighten(client, model, plan):
     prompt = "\n".join([
         f"Shorten the narration of this YouTube Short to {lo}-{hi} words in total (now {words}): the result MUST",
         f"have at most {hi} words - cut about {max(10, round(100 * (1 - hi / words)))}% of the words.",
-        f"Keep exactly {len(plan.scenes)} lines, in order, each about {per} words or fewer. Keep every number,",
-        "the catch, the insider detail and the last line's concrete first step; keep spoken numbers in words.",
+        f"Keep exactly {len(plan.scenes)} lines, in order, each about {per} words or fewer.",
+        niche().get("keep_lines", "Keep every number, the catch, the insider detail and the last line's concrete "
+                                  "first step; keep spoken numbers in words."),
         "Cut warm-ups, repeats and anything the on-screen text already shows. Natural speech, full sentences;",
         "transitions like 'So where's the money?' may stay if they are short. The last line ends with a full stop.",
         "",
@@ -1035,6 +1089,59 @@ def _tighten(client, model, plan):
     for s, line in zip(plan.scenes, lines):
         s.narration = line
     print(f"[info] body shortened {words} -> {new} words", flush=True)
+    return plan
+
+
+class StoryLine(BaseModel):
+    speaker: str = Field(description="'narrator' or 'other'")
+    text: str = Field(description="the spoken line")
+
+
+class StoryBody(BaseModel):
+    lines: list[StoryLine] = Field(description="the body scenes in the same order, one entry per scene")
+
+
+def _punch_up(client, model, plan, story):
+    """'stories' only: a body that ignored its format (no second person in a sketch) or its language setting is
+    rewritten. The rewrite with the fewest problems wins; a failure keeps the script as it is."""
+    if not story:
+        return plan
+    swearing = env("SWEARING", "mild")
+    body = [(s.speaker, s.narration) for s in plan.scenes]
+    left = stories.problems([t for _, t in body], [w for w, _ in body], story, swearing)
+    tried = 0
+    for m in text_models() if left else []:   # the best model first: the one that wrote it just missed the point
+        if tried == 3 or not left:
+            break
+        prompt = "\n".join([
+            f"Rewrite the narration of this YouTube Short: {plan.topic}. What is wrong with it now:",
+            *[f"- {p}" for p in left], "", *stories.FORMATS[story]["rules"], "", *stories.HUMOR, "",
+            f"Exactly {len(body)} lines, line k stays about scene k (its picture is already drawn).",
+            f"{env('BODY_WORDS', '105-130')} words in all. Same true facts, no new figures, spoken numbers in words. The last",
+            "line is the sting. It must work right after any of these hooks: " + " | ".join(h.text for h in plan.hooks[:3]),
+            "", *[f"{i}. [{w}] {t}" for i, (w, t) in enumerate(body, 1)]])
+        try:
+            out = _hard_timeout(lambda: StoryBody.model_validate_json(_output(client.interactions.create(
+                model=m, input=prompt, system_instruction=GUARD, timeout=60,
+                response_format={"type": "text", "mime_type": "application/json",
+                                 "schema": StoryBody.model_json_schema()}), "text")), 70).lines
+        except Exception as e:
+            print(f"[warn] {m} could not rewrite the story: {str(e)[:160]}", flush=True)
+            continue
+        tried += 1
+        new = [("other" if x.speaker.strip().lower() == "other" else "narrator", x.text.strip()) for x in out]
+        limit = _body_limit()
+        if len(new) != len(body) or not all(t for _, t in new) or \
+                (limit and sum(len(t.split()) for _, t in new) > limit[1] * 1.2):
+            print(f"[warn] {m}: rewritten story rejected (wrong length)", flush=True)
+            continue
+        now = stories.problems([t for _, t in new], [w for w, _ in new], story, swearing)
+        if len(now) < len(left):
+            body, left = new, now
+    for s, (who, text) in zip(plan.scenes, body):
+        s.speaker, s.narration = who, text
+    if left:
+        print(f"[warn] story still misses its format ({story}): {len(left)} problem(s)", flush=True)
     return plan
 
 
@@ -1068,7 +1175,8 @@ def critic(job, client, plan):
         "Read this Short line by line. Find the ONE body line where most viewers would swipe away: a warm-up,",
         "a repeat, a vague claim, a line that answers the question too early or gives nothing new. Rewrite",
         "only that line so it pulls the viewer to the next one - same facts, the same figures, spoken words,",
-        "no longer than it was. Every number in that line stays in the rewrite word for word (write 'two",
+        *(["Keep its joke, its swear words and who is speaking."] if is_stories() else []),
+        "The rewrite is no longer than the line was. Every number in that line stays in the rewrite word for word (write 'two",
         "hundred dollars', never 'that'). If every line earns the next one, swipe_line is 0.",
         "",
         f"Hook: {hook}",
@@ -1158,6 +1266,15 @@ def fact_check(job, client, plan, own_script=False):
         return plan
 
     applied = []
+    if is_stories() and mode == "fix" and not own_script:   # a hook with a wrong fact is not offered at all
+        bad = {i.hook for i in report.issues if i.scene == 0 and i.severity == "high"}
+        said = " ".join(x.narration for x in plan.scenes)   # nor one with a figure the story never says
+        bad |= {k for k, h in enumerate(plan.hooks, 1) if _figures(h.text) - _figures(said) - {"one"}
+                or ("percent" in h.text.lower() and "percent" not in said.lower())}
+        good = [h for k, h in enumerate(plan.hooks, 1) if k not in bad]
+        if good and len(good) < len(plan.hooks):
+            plan.hooks = good
+            applied.append(0)
     if mode == "fix" and not own_script:
         for issue in report.issues:
             if issue.severity == "high" and 1 <= issue.scene <= len(plan.scenes) and issue.fixed_narration.strip():
@@ -1192,10 +1309,13 @@ def prompt_check(job, client, plan):
     if not flag("PROMPT_CHECK", "true"):
         return plan
     listing = "\n".join([f"SCENE 0 (hook): {plan.hook_visual}"] +
-                        [f"SCENE {i}: {x.image_prompt}   [voice: {x.narration}]" for i, x in enumerate(plan.scenes, 1)])
+                        [f"SCENE {i}: {x.image_prompt}   [voice: {x.narration}]" for i, x in enumerate(plan.scenes, 1)] +
+                        [f"SCENE {i} SECOND SHOT: {x.image_prompt_2}" for i, x in enumerate(plan.scenes, 1)
+                         if x.image_prompt_2.strip() and int(_num("SHOTS_PER_SCENE", 1)) >= 2])
     prompt = "\n".join([
         f"You review picture prompts for FLUX.1 schnell, for a YouTube Short about: {plan.topic}.",
         f"Every picture gets this style added: {env('IMAGE_STYLE', 'photorealistic, cinematic light')}.",
+        *([stories.PROMPT_CHECK] if is_stories() else []),
         "Rewrite a prompt ONLY if it is likely to give a defective or wrong picture:",
         "- hands, fingers or people holding/using small objects in close-up; faces in close-up;",
         "- crowds or several people interacting; distorted bodies are likely;",
@@ -1203,8 +1323,10 @@ def prompt_check(job, client, plan):
         "- mirrors, reflections, keyboards, intricate machinery or many small identical parts up close;",
         "- several unrelated subjects in one frame, or a subject that does not show what the voice says;",
         "- abstract ideas (profit, success) instead of something visible.",
-        "A rewrite keeps the scene's meaning: one clear subject, a plain setting, a camera angle and light,",
-        "people from behind, at a distance or as silhouettes. Max 45 words, English, no text in the picture.",
+        "A rewrite keeps the scene's meaning: one clear subject, " + ("its place," if is_stories() else "a plain setting,")
+        + " a camera angle and light,",
+        "" if is_stories() else "people from behind, at a distance or as silhouettes.",
+        "Max 45 words, English, no text in the picture.",
         "Return only the prompts you changed; an empty list if all are fine.",
         "",
         listing,
@@ -1231,9 +1353,10 @@ def prompt_check(job, client, plan):
             changed.append({"scene": 0, "problem": fix.problem, "before": plan.hook_visual, "after": new})
             plan.hook_visual = new
         elif 1 <= fix.scene <= len(plan.scenes):
-            s = plan.scenes[fix.scene - 1]
-            changed.append({"scene": fix.scene, "problem": fix.problem, "before": s.image_prompt, "after": new})
-            s.image_prompt = new
+            s, name = plan.scenes[fix.scene - 1], "image_prompt_2" if fix.second else "image_prompt"
+            changed.append({"scene": fix.scene, "second": fix.second, "problem": fix.problem,
+                            "before": getattr(s, name), "after": new})
+            setattr(s, name, new)
     if changed:
         (job.dir / "plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     _write_json(job.dir / "promptcheck.json", {"changed": changed, "at": _now()})
@@ -1379,7 +1502,7 @@ def improve_hooks(job, client, plan):
             f"Each hook is scored 0-100; the target is {target}+. The score is 70% the average and 30% the",
             "WEAKEST of five properties, so fix the weakest ones first:",
             *[f"- {k}: {d}" for k, d in hookscore_shorts.describe(env("NICHE_KIND", "business")).items()],
-            "A strong hook has a figure from the body in its first five words, says what is won or lost",
+            N.get("hook_strong", "A strong hook has a figure from the body in its first five words, says what is won or lost"),
             f"{N['hook_stakes']} and leaves a gap the video closes, e.g. {N['hook_example']}",
             "- but only with figures and facts from THIS body.",
             "",
@@ -1413,8 +1536,9 @@ def improve_hooks(job, client, plan):
             "nothing invented or inflated; (3) it sounds like natural speech, not keyword stuffing; (4) it",
             "promises nothing the body does not deliver; (5) no spelling or grammar mistakes; (6) a listener",
             "understands it on first hearing - reject anything forced, contradictory or meaningless read aloud",
-            "(e.g. 'how can you never risk your savings before...'); (7) its loop_line, said right before it,",
-            "flows into it as one natural thought.",
+            "(e.g. 'how can you never risk your savings before...').",
+            *(["(7) its loop_line, said right before it, flows into it as one natural thought."]
+              if flag("LOOP_ENDING", "true") else ["Ignore the loop_line."]),
             f"Framing the viewer's own situation ({N['viewer_framing']}) is",
             f"fine and is NOT an invented fact - judge only claims about the {N['subject']} and its numbers.",
             "",
@@ -1444,10 +1568,24 @@ def improve_hooks(job, client, plan):
     return plan
 
 
-def pick_hook(job, hooks, topic=""):
+class HookChoice(BaseModel):
+    n: int = Field(description="the number of the sentence that stops the scroll")
+
+
+def pick_hook(job, hooks, topic="", client=None):
     scored = score_hooks(job, [h.text for h in hooks], topic)
     if not scored:
         return hooks[0].text, None, []
+    if is_stories() and client:   # the score counts words; which strange event stops a viewer needs a reader
+        top = max(r["verdict"] for r in scored)
+        near = [r for r in scored if r["verdict"] >= top - 20]   # but a clearly weak hook is not a candidate
+        try:
+            n = _ask(client, "\n".join([stories.JUDGE, "", *[f"{i}. {r['hook']}" for i, r in enumerate(near, 1)]]),
+                     HookChoice, 45).n
+            if 1 <= n <= len(near):
+                return near[n - 1]["hook"], near[n - 1], scored
+        except PipelineError as e:
+            print(f"[warn] no hook judge ({str(e)[:120]}); the highest score wins", flush=True)
     best = max(scored, key=lambda r: r["verdict"])
     return best["hook"], best, scored
 
@@ -1549,12 +1687,12 @@ def mock_tts(text, path):
 _kokoro, _kokoro_lock = {}, threading.Lock()
 
 
-def tts_kokoro(text, path):
+def tts_kokoro(text, path, voice=None):
     """Kokoro-82M: a free open voice model that runs on this computer (no service to go down).
     Slower than Edge on a CPU, but never refused. Returns word timings for exact subtitles."""
     import numpy as np
     from kokoro import KPipeline
-    voice = env("KOKORO_VOICE", "am_michael")
+    voice = voice or env("KOKORO_VOICE", "am_michael")
     lang = "b" if voice.startswith("b") else "a"     # British or American English
     try:   # the Speed slider (+8%) works for Kokoro too
         speed = 1 + float(env("EDGE_RATE", "+8%").rstrip("%")) / 100
@@ -1580,12 +1718,13 @@ def tts_kokoro(text, path):
     return words or None
 
 
-def voice_over(client, text, path, mock):
-    """edge-tts is free, so test runs use it too; the tone is only a fallback for offline tests."""
+def voice_over(client, text, path, mock, other=False):
+    """edge-tts is free, so test runs use it too; the tone is only a fallback for offline tests.
+    other: the second person of a sketch speaks (Kokoro only; the other engines keep one voice)."""
     provider = env("TTS_PROVIDER", "edge")
     if provider == "kokoro":
         try:
-            return tts_kokoro(text, path)
+            return tts_kokoro(text, path, env("KOKORO_VOICE_2", "bm_george") if other else None)
         except Exception as e:   # a voice-over in Edge's voice beats no video
             print(f"[warn] Kokoro failed ({str(e)[:160]}); using Edge for this line", flush=True)
             provider = "edge"
@@ -1777,6 +1916,9 @@ def text_overlay(job, idx, text, label, shade=False, force_text=False):
         longest = max(len(x) for x in lines)
         size = 150 if longest <= 9 else 116 if longest <= 11 else 96
         top = 780 - len(lines) * size * 1.15 / 2
+        if is_stories():   # the characters' faces are in the middle: the text goes right under the series tag
+            size = min(size, 116 if len(lines) == 1 else 88)
+            top = 385
         for k, line in enumerate(lines):
             f = job / f"text_{idx:02}_{k}.txt"
             y = int(top + k * size * 1.15)
@@ -1807,6 +1949,8 @@ FRAMES = ["result", "before-after", "pov", "number"]
 def hook_frame(episode):
     """The opening frame's style: one fixed style, or 'rotate' through them by episode so the A/B
     stats can show which first frame keeps viewers."""
+    if is_stories():
+        return "result"   # the strangest moment of the story, never a number card or a split screen
     style = env("HOOK_FRAME", "result")
     return FRAMES[(episode or 0) % len(FRAMES)] if style == "rotate" else style
 
@@ -1856,6 +2000,9 @@ def _count_line(line):
     if value < 2:
         return None
     esc = lambda x: x.replace("%", "%%")
+    if "," in num and value < 1_000_000:   # keep the comma of $10,000 while it counts
+        n = f"min({value},{value}*t/0.7)"
+        return f"{esc(head)}%{{eif:floor({n}/1000):d}},%{{eif:mod({n},1000):d:3}}{unit or ''}{esc(tail)}", value
     return f"{esc(head)}%{{eif:min({value},{value}*t/0.7):d}}{unit or ''}{esc(tail)}", value
 
 
@@ -2787,7 +2934,7 @@ def _produce(job, topic, mock, use_video, lines, choose=False, after=None):
     else:
         plan = fact_check(job, client, plan, own_script=bool(lines))
         plan = prompt_check(job, client, plan)
-    hook, hook_score, hook_scores = pick_hook(d, plan.hooks, plan.topic)
+    hook, hook_score, hook_scores = pick_hook(d, plan.hooks, plan.topic, client)
     if lines:
         hook = lines[0]  # the creator's own hook, scored only for information
         hook_score = next((h for h in hook_scores if h.get("hook", "").strip() == hook), None)
@@ -2983,13 +3130,13 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
     job.stage("script", "done", f"{len(plan.hooks)} hooks, {len(plan.scenes) + 1 + bool(loop_line)} scenes"
               + (f", part {k}/{total}" if total > 1 else "") + (f", variant {variant}" if variant else ""))
 
-    frame = hook_frame(episode)
+    frame, story = hook_frame(episode), story_format(episode)
     two = int(_num("SHOTS_PER_SCENE", 1)) >= 2
     scenes_in = [{"text": hook, "prompt": plan.hook_visual, "query": plan.hook_stock_query,
                   "on_screen": plan.hook_on_screen,
                   "prompt2": plan.hook_visual_before if frame == "before-after" else "", "split": frame == "before-after"}] + \
                 [{"text": s.narration, "prompt": s.image_prompt, "query": s.stock_query,
-                  "on_screen": s.on_screen,
+                  "on_screen": s.on_screen, "other": story == "sketch" and s.speaker.strip().lower() == "other",
                   # the model sometimes leaves the second shot out: then a close-up of the same scene
                   "prompt2": (s.image_prompt_2.strip() or f"A close-up detail from the same moment: {s.image_prompt}")
                   if two else ""} for s in plan.scenes]
@@ -3005,7 +3152,7 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
     job.stage("voice", "running", f"0/{n}")
     words = []
     for i, s in enumerate(scenes_in):
-        words.append(voice_over(client, s["text"], d / f"voice_{i:02}.wav", mock))
+        words.append(voice_over(client, s["text"], d / f"voice_{i:02}.wav", mock, other=bool(s.get("other"))))
         job.stage("voice", "running", f"{i + 1}/{n}")
     job.stage("voice", "done", f"{n} clips, {env('TTS_PROVIDER', 'edge')}"
               + (f" · {env('EDGE_VOICE').split('-')[-1].replace('Neural', '')}" if env("TTS_PROVIDER", "edge") == "edge"
@@ -3030,7 +3177,7 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
         elif i == 0 and frame == "number":
             # the opening is the big number itself on a moving colour card
             count["cards"] += 1
-            entry["card"] = (s["on_screen"], label)
+            entry["card"] = (s["on_screen"] or _guess_on_screen(s["text"]), label)
         elif reuse and reuse.exists():
             shutil.copy(reuse, d / reuse.name)
             count["reused pictures"] = count.get("reused pictures", 0) + 1
@@ -3052,7 +3199,7 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
                              overlay=text_overlay(d, i, s["on_screen"], label, shade=True))
             else:
                 count["cards"] += 1
-                entry["card"] = (s["on_screen"], label)
+                entry["card"] = (s["on_screen"] or _guess_on_screen(s["text"]), label)
         elif provider in ("flux", "openverse"):
             # flux -> openverse photo -> number card: each step only when the previous one fails
             photo = d / f"img_{i:02}.jpg"
@@ -3087,7 +3234,7 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
                     entry.update(visual2=second[0], visual2_is_video=second[1], split=bool(s.get("split")))
             else:
                 count["cards"] += 1
-                entry["card"] = (s["on_screen"], label)
+                entry["card"] = (s["on_screen"] or _guess_on_screen(s["text"]), label)
         elif provider == "gemini" and mock:
             entry["visual"] = d / f"img_{i:02}.png"
             mock_image(i, entry["visual"])
@@ -3100,10 +3247,10 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
             except PipelineError:
                 # one blocked picture should not cost the whole video: show the key fact instead
                 print(f"[warn] image {i} failed, using a card instead", flush=True)
-                entry.update(visual=None, card=(s["on_screen"], label))
+                entry.update(visual=None, card=(s["on_screen"] or _guess_on_screen(s["text"]), label))
                 count["cards"] += 1
         else:
-            entry["card"] = (s["on_screen"], label)
+            entry["card"] = (s["on_screen"] or _guess_on_screen(s["text"]), label)
             count["cards"] += 1
         scenes.append(entry)
         job.stage("visuals", "running", f"{i + 1}/{n} · {provider}")
@@ -3155,6 +3302,8 @@ def _build(job, ctx, hook, loop_line, title, variant=None, variant_of=None, musi
         "hook": hook,
         "comment": (plan.comment or "").strip()[:500] or None,
         "hook_frame": frame,
+        "niche_kind": env("NICHE_KIND", "business"),
+        "story_format": story,
         "hook_formula": next((h.formula_id for h in plan.hooks
                               if " ".join(h.text.split()) == " ".join(hook.split())), "your-own"),
         "cover": cover,

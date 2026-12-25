@@ -7,6 +7,7 @@
 /files/<job>/<name>                     artifacts (video, images, voice)
 """
 import datetime
+import datetime as dt
 import hmac
 import json
 import mimetypes
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -98,6 +100,111 @@ def _redo_loop(pause=1200, give_up=48):
             _busy.release()
 
 
+CATCH_UP_AFTER, CATCH_UP_TRIES = 20, 3   # minutes after PUBLISH_TIME; tries a day
+
+
+def _daily_mark(**changes):
+    """daily.json of the current channel: {date, state (running|done|waiting|failed), job, tries, at}."""
+    path = space.folder() / "daily.json"
+    data = {**(pipeline._read_json(path) or {}), **changes, "at": pipeline._now()}
+    pipeline._write_json(path, data)
+    return data
+
+
+def _local_now():
+    return dt.datetime.now(ZoneInfo(pipeline.env("PUBLISH_TIMEZONE", "America/New_York")))
+
+
+def _make_daily(topic=None, mock=None, use_video_hook=None):
+    """The current channel's daily video, recorded in daily.json so a missed or failed day is caught up."""
+    choose = pipeline.flag("PICK_HOOK") and not mock
+    after = {"daily": True, "publish": {"mode": "auto", "platforms": social.default_platforms()}}
+    today, job = _local_now().date().isoformat(), pipeline.new_job_id()
+    if not mock:
+        old = pipeline._read_json(space.folder() / "daily.json") or {}
+        _daily_mark(date=today, state="running", job=job,
+                    tries=(old.get("tries", 0) if old.get("date") == today else 0) + 1)
+    try:
+        result = pipeline.produce(topic=topic, mock=mock, use_video_hook=use_video_hook, choose=choose, after=after,
+                                  job_id=job)
+    except Exception:
+        if not mock:
+            _daily_mark(state="failed")
+        raise
+    if not mock:
+        _daily_mark(state="waiting" if result.get("waiting") else "done")
+    return result
+
+
+def _catch_up_due(now):
+    """Does the current channel still need today's video? The n8n timer does not make up for a day the
+    computer was off or asleep at PUBLISH_TIME, and a video that failed is not tried again by itself."""
+    hh, mm = (int(x) for x in pipeline.env("PUBLISH_TIME", "18:00").split(":"))
+    if now < now.replace(hour=hh, minute=mm, second=0, microsecond=0) + dt.timedelta(minutes=CATCH_UP_AFTER):
+        return False
+    mark = pipeline._read_json(space.folder() / "daily.json")
+    if mark is None:   # the first start of this feature: today's video may exist already
+        _daily_mark(date=now.date().isoformat(), state="done", job=None, tries=0)
+        return False
+    if mark.get("date") != now.date().isoformat():
+        return True
+    if mark.get("state") in ("done", "waiting") or mark.get("tries", 0) >= CATCH_UP_TRIES:
+        return False
+    job = pipeline._read_json(pipeline.job_dir(mark["job"]) / "status.json") if mark.get("job") else None
+    if (job or {}).get("state") == "done":   # the creator pressed Retry
+        _daily_mark(state="done")
+        return False
+    return True
+
+
+def _catch_up():
+    """Make and post today's video for every daily channel that missed it."""
+    for meta in space.all_channels():
+        if not meta.get("daily", True):
+            continue
+        with space.use(meta["id"]):
+            now = _local_now()
+            if not _catch_up_due(now) or not _busy.acquire(blocking=False):
+                continue
+            try:
+                if not _catch_up_due(now):   # made while we waited for the lock
+                    continue
+                check_limit(1)
+                mark = pipeline._read_json(space.folder() / "daily.json") or {}
+                old = mark.get("job") if mark.get("date") == now.date().isoformat() else None
+                if old and pipeline.job_dir(old).is_dir() and pipeline.retry_mode(old) == "resume":
+                    _daily_mark(state="running", tries=mark.get("tries", 0) + 1)
+                    try:
+                        result, _ = pipeline.resume(old)
+                    except Exception:
+                        _daily_mark(state="failed")
+                        raise
+                    _daily_mark(state="done")
+                else:
+                    print(f"[info] {meta['name']}: no video today yet, making it now", flush=True)
+                    result = _make_daily()
+                if not result.get("waiting"):
+                    # 'auto' hours after PUBLISH_TIME would wait until tomorrow and meet tomorrow's video
+                    mode = "public" if pipeline.flag("AUTO_PUBLISH") else "auto"
+                    _send_to_n8n(result["job_id"], mode, social.default_platforms())
+            except Exception as e:
+                traceback.print_exc()
+                if isinstance(e, HTTPException):
+                    notify.send("error", f"❌ Today's video was not made or not sent to n8n: {str(e.detail)[:300]}")
+            finally:
+                _busy.release()
+
+
+def _catch_up_loop():
+    import time
+    while True:
+        time.sleep(300)
+        try:
+            _catch_up()
+        except Exception as e:
+            print(f"[warn] daily catch-up: {str(e)[:200]}", flush=True)
+
+
 def _refs_loop():
     """References: every channel searches YouTube when its REF_EVERY_DAYS have passed (checked every 15 min)."""
     import time
@@ -109,6 +216,7 @@ def _refs_loop():
 if not pipeline.SANDBOX:   # the test copy must not answer the real bot's buttons or spend the picture quota
     threading.Thread(target=_refs_loop, daemon=True).start()
     threading.Thread(target=_stats_loop, daemon=True).start()
+    threading.Thread(target=_catch_up_loop, daemon=True).start()     # a day missed while the computer was off
     threading.Thread(target=notify.poll_loop, daemon=True).start()   # Telegram button presses
     threading.Thread(target=_redo_loop, daemon=True).start()         # FLUX pictures for card-only videos
 STATIC = Path(__file__).parent / "static"
@@ -1778,11 +1886,8 @@ def produce(req: ProduceRequest | None = None):
                 with space.use(meta["id"]):
                     check_limit(1)    # the channel owner's plan
                     # PICK_HOOK: the video waits after its script; the Studio posts it once the creator picked
-                    choose = pipeline.flag("PICK_HOOK") and not req.mock
-                    after = {"daily": True, "publish": {"mode": "auto", "platforms": social.default_platforms()}}
-                    result = pipeline.produce(topic=(req.topic or "").strip() or None,
-                                              mock=req.mock, use_video_hook=req.use_video_hook,
-                                              choose=choose, after=after)
+                    result = _make_daily(topic=(req.topic or "").strip() or None, mock=req.mock,
+                                         use_video_hook=req.use_video_hook)
                     if result.get("waiting"):
                         waiting.append({"job_id": result["job_id"], "channel": meta["id"]})
                         continue

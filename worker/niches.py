@@ -6,6 +6,8 @@ A template is what a new channel starts with: its settings, script rules and sta
 """
 from pathlib import Path
 
+import stories
+
 HERE = Path(__file__).parent
 
 KINDS = {
@@ -66,6 +68,8 @@ KINDS = {
     },
 }
 
+KINDS["stories"] = stories.SUBJECT
+
 
 def kind(name):
     return KINDS.get(name or "business", KINDS["business"])
@@ -95,6 +99,17 @@ Never:
 SPORT_TOPICS = HERE / "sport_health_ideas.txt"
 
 TEMPLATES = {
+    "stories": {
+        "label": "Money stories: dark humour",
+        "settings": {
+            "NICHE_KIND": "stories",
+            "CHANNEL_NICHE": "the funny, ugly truth of how money is really made: true stories of scams, flops, dirty "
+                             "tricks and stupid ideas that worked, told with dark humour",
+            **stories.SETTINGS,
+        },
+        "rules": stories.RULES,
+        "topics": HERE / "story_ideas.txt",
+    },
     "business": {
         "label": "Business: 365 Businesses That Make Money",
         "settings": {},   # the settings in .env were written for this niche

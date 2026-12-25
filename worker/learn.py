@@ -50,7 +50,8 @@ def videos():
                     "seconds": r.get("seconds"), "words": sum(len(x.split()) for x in body) or None,
                     "retention": s["avg_view_pct"], "avg_seconds": s.get("avg_view_s"), "views": s.get("views") or 0,
                     "likes": s.get("likes") or 0, "subs": s.get("subs") or 0, "youtube_id": yid,
-                    "posted": at.isoformat() if at else None, "from_ref": bool(st.get("ref"))})
+                    "posted": at.isoformat() if at else None, "from_ref": bool(st.get("ref")),
+                    "kind": r.get("niche_kind") or "business", "format": r.get("story_format")})
     return sorted(out, key=lambda v: v["retention"], reverse=True)
 
 
@@ -90,6 +91,7 @@ def insights():
     avg = _mid(vs)
     formula = [r for r in _group(vs, "formula") if r["videos"] >= 2]
     frame = [r for r in _group(vs, "frame") if r["videos"] >= 2]
+    formats = [r for r in _group([v for v in vs if v["format"]], "format")]
     advice = ""
     if len(vs) >= 5:
         advice = f"{len(vs)} videos, {avg}% viewed (median; a Short watched twice counts over 100%)."
@@ -101,7 +103,7 @@ def insights():
             b = max(ln, key=lambda r: r["retention"])
             advice += f" Length {b['name']} holds best ({b['retention']}%)."
     return {"videos": len(vs), "average": avg, "best": vs[:3], "worst": vs[-3:][::-1] if len(vs) >= 6 else [],
-            "formula": formula, "frame": frame, "length": _length(vs), "advice": advice, "all": vs,
+            "formula": formula, "frame": frame, "format": formats, "length": _length(vs), "advice": advice, "all": vs,
             "learn": pipeline.flag("LEARN_FROM_STATS", "true")}
 
 
@@ -109,7 +111,8 @@ def prompt_hint():
     """For the script prompt: real hooks of this channel ranked by how long people watched."""
     if not pipeline.flag("LEARN_FROM_STATS", "true"):
         return []
-    vs = videos()
+    kind = pipeline.env("NICHE_KIND", "business")
+    vs = [v for v in videos() if v["kind"] == kind]   # start-a-business hooks teach nothing about stories
     if len(vs) < 5:
         return []
     avg = _mid(vs)

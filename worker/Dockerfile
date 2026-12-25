@@ -19,7 +19,7 @@ RUN python -m spacy download en_core_web_sm \
 voices = {'a': ['am_michael','am_fenrir','am_puck','am_echo','am_eric','am_liam','am_onyx','am_adam','af_heart','af_bella','af_nicole','af_sarah','af_nova','af_sky'], \
           'b': ['bm_george','bm_fable','bm_lewis','bm_daniel','bf_emma','bf_isabella']}; \
 [[KPipeline(lang_code=l, repo_id='hexgrad/Kokoro-82M').load_voice(v) for v in vs] for l, vs in voices.items()]"
-COPY app.py pipeline.py social.py earnings.py topics.py notify.py abtest.py refs.py learn.py hookscore_shorts.py space.py auth.py mail.py niches.py plans.py business_ideas.txt sport_health_ideas.txt ./
+COPY app.py pipeline.py social.py earnings.py topics.py notify.py abtest.py refs.py learn.py hookscore_shorts.py stories.py space.py auth.py mail.py niches.py plans.py business_ideas.txt sport_health_ideas.txt story_ideas.txt ./
 COPY static ./static
 
 # HF_HUB_OFFLINE: Kokoro uses the model baked in above and never asks huggingface.co again

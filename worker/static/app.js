@@ -1389,7 +1389,7 @@ function refInsights(ins) {
   return `${ins.advice ? `<p>💡 ${esc(ins.advice)}</p>` : ""}
     <h3>Watched longest</h3><ol class="ref-hooks">${ins.best.map(row).join("")}</ol>
     ${ins.worst.length ? `<h3>Lost viewers</h3><ol class="ref-hooks">${ins.worst.map(row).join("")}</ol>` : ""}
-    ${table(ins.formula, "Hook formula")}${table(ins.length, "Length")}${table(ins.frame, "First frame")}
+    ${table(ins.format || [], "Story format")}${table(ins.formula, "Hook formula")}${table(ins.length, "Length")}${table(ins.frame, "First frame")}
     <p class="muted" style="font-size:12px;margin-bottom:0">${ins.learn ? "These hooks go into every new script as examples (Settings → Content)." : "Learning from stats is off (Settings → Content)."}</p>`;
 }
 

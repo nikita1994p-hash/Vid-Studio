@@ -20,6 +20,8 @@ import os
 import re
 from pathlib import Path
 
+import stories
+
 _ONES = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
                                     "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
 _TENS = {w: 10 * i for i, w in enumerate("_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()) if i > 1}
@@ -191,10 +193,14 @@ DESCRIBE_HEALTH = {**DESCRIBE,
 
 
 def fix(kind="business"):
+    if kind == "stories":
+        return stories.FIX
     return FIX_HEALTH if kind == "health" else FIX
 
 
 def describe(kind="business"):
+    if kind == "stories":
+        return stories.DESCRIBE
     return DESCRIBE_HEALTH if kind == "health" else DESCRIBE
 
 
@@ -213,7 +219,7 @@ def band(v):
 def score(text, topic="", kind="business"):
     t = digits(text.replace("\n", " ").strip())
     tw = _topic_words(topic)
-    parts = {name: fn(t, tw, kind) for name, fn in PROPS}
+    parts = stories.score(t, tw, _hook_max()) if kind == "stories" else {name: fn(t, tw, kind) for name, fn in PROPS}
     vals = list(parts.values())
     verdict = round(0.7 * sum(vals) / len(vals) + 0.3 * min(vals))
     best, hits = "Unclassified", 0

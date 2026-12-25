@@ -30,6 +30,7 @@ REFS = space.Here("refs.json")
 API = "https://www.googleapis.com/youtube/v3"
 DEFAULT_QUERIES = {
     "business": "business ideas,ai side hustle,tiktok shop side hustle,reselling side hustle,how much I made side hustle,viral side hustle,side hustle ideas",
+    "stories": "business story,how it secretly makes money,why is it so expensive,biggest business fail,scam story explained,genius marketing trick,company mistake cost millions,weird business that worked",
     "health": "health tips,exercise tips,healthy habits",
 }
 
@@ -191,10 +192,13 @@ def _rate(items):
         "Investing, trading, options, crypto, bank or card sign-up bonuses, loans and any other financial product",
         "are never a topic here (that is financial advice): fit 0-20 and an empty topic.",
         "A video in another language or about another country's market (rupees, lakh...) can still lend an idea",
-        "that works for this audience, but its fit is at most 60; a fit above 60 needs an idea this audience",
-        "can start at home. This channel only covers what is going viral or trending right now (new tech and AI,",
-        "reselling trends, creator-economy and online work, seasonal booms): a classic local service with nothing",
-        "new about it (laundromat, vending machines, car wash, cleaning...) gets a fit of at most 40.",
+        "that works for this audience, but its fit is at most 60.",
+        *(["The topic is one line of 8-20 words with the true story and its absurd twist. A 'how to start' or 'side",
+           "hustle' video with no story in it gets a fit of at most 30."] if pipeline.is_stories() else [
+           "A fit above 60 needs an idea this audience can start at home. This channel only covers what is going viral",
+           "or trending right now (new tech and AI, reselling trends, creator-economy and online work, seasonal booms):",
+           "a classic local service with nothing new about it (laundromat, vending machines, car wash, cleaning...) gets",
+           "a fit of at most 40."]),
         "For each one also give why it took off (the hook, the angle or the format), the",
         "topic it becomes here and the angle that keeps what worked. Never copy its title or words.",
         "Answer for every number.",
@@ -219,7 +223,7 @@ def _rate(items):
         if v:
             x["market"] = (v.market or "").strip().lower()
             x.update(fit=max(0, min(100, v.fit)), why=pipeline.strip_contacts(v.why)[:200],
-                     topic=" ".join(v.topic.split())[:80], angle=pipeline.strip_contacts(v.angle)[:240])
+                     topic=" ".join(v.topic.split())[:200 if pipeline.is_stories() else 80], angle=pipeline.strip_contacts(v.angle)[:240])
 
 
 def _short(n):
